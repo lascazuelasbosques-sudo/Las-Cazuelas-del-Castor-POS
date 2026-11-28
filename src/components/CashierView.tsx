@@ -10,6 +10,7 @@ import { db, auth } from "../firebase";
 import { collection, onSnapshot, query, where, orderBy, doc, updateDoc, addDoc, deleteDoc, writeBatch, getDocs, getDocsFromServer, arrayUnion } from "firebase/firestore";
 import { handleFirestoreError, OperationType } from "../lib/firestoreErrorHandler";
 import { isDrinkItem } from "../lib/drinkUtils";
+import { consolidateReceiptItems } from "../lib/receiptUtils";
 import { 
   getUsbPrinterDiagnostic, 
   autoConnectUsbPrinter, 
@@ -1222,21 +1223,14 @@ const safeParseDate = (timestamp: any): Date => {
         });
       });
 
-      const itemsSummary: { name: string, quantity: number, price: number }[] = [];
-      selectedGroup.orders.forEach(order => {
-        order.items.forEach(item => {
-          const existing = itemsSummary.find(i => i.name === item.name);
-          if (existing) {
-            existing.quantity += item.quantity;
-          } else {
-            itemsSummary.push({ name: item.name, quantity: item.quantity, price: item.price });
-          }
-        });
-      });
-
-      if (paymentDisposableQuantity > 0) {
-        itemsSummary.push({ name: "Desechable", quantity: paymentDisposableQuantity, price: disposablePrice });
-      }
+      const rawSummaryItems = [
+        ...selectedGroup.orders.flatMap(order => order.items || []),
+        ...(paymentDisposableQuantity > 0
+          ? [{ productId: 'disposable', name: 'Desechable', quantity: paymentDisposableQuantity, price: disposablePrice }]
+          : [])
+      ];
+      const itemsSummary: { name: string, quantity: number, price: number }[] = consolidateReceiptItems(rawSummaryItems)
+        .map(item => ({ name: item.name, quantity: item.quantity, price: item.price }));
 
       // Add cash log entry with deterministic ID to guarantee idempotency and avoid duplicates
       const sortedOrderIds = selectedGroup.orders.map(order => order.id).sort().join('_');
@@ -1282,12 +1276,38 @@ const safeParseDate = (timestamp: any): Date => {
         await setOfflineDoc("cashLogs", paymentLogId, paymentLogData);
       }
 
-      setLastPaymentData({ group: selectedGroup, method: paymentMethod, total: finalTotal });
+      const groupForReceipt: GroupedOrder = paymentDisposableQuantity > 0
+        ? {
+            ...selectedGroup,
+            total: selectedGroup.total + disposableTotal,
+            orders: [
+              ...selectedGroup.orders,
+              {
+                ...(selectedGroup.orders[0] || {
+                  tableNumber: selectedGroup.displayTitle,
+                  waiterName: selectedGroup.waiterNames[0] || 'Caja',
+                  waiterId: auth.currentUser?.uid || 'anon',
+                  status: 'paid' as const,
+                  createdAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                  isTakeaway: selectedGroup.isTakeaway,
+                  takeawayFee: 0,
+                  total: disposableTotal,
+                }),
+                id: 'disposable-extra',
+                items: [{ productId: 'disposable', name: 'Desechable', quantity: paymentDisposableQuantity, price: disposablePrice }],
+                total: disposableTotal
+              }
+            ]
+          }
+        : selectedGroup;
+
+      setLastPaymentData({ group: groupForReceipt, method: paymentMethod, total: finalTotal });
       setShowPaymentModal(false);
 
       // Auto print ticket immediately upon payment confirmation
       await triggerAutoPrintTicket({
-        group: selectedGroup,
+        group: groupForReceipt,
         method: paymentMethod,
         subtotal: (selectedGroup?.total || 0) + disposableTotal,
         cardFee: cardFee,
@@ -2005,9 +2025,10 @@ const safeParseDate = (timestamp: any): Date => {
   }) => {
     try {
       const g = ticketInfo.group;
-      const allItems = g.orders 
+      const rawAllItems = g.orders 
         ? g.orders.flatMap(o => o.items || []) 
         : ((g as any).items || []);
+      const allItems = consolidateReceiptItems(rawAllItems);
 
       const subtotalVal = ticketInfo.subtotal !== undefined ? ticketInfo.subtotal : (g.total || ticketInfo.total);
       const feeVal = ticketInfo.cardFee !== undefined 
@@ -2060,7 +2081,7 @@ const safeParseDate = (timestamp: any): Date => {
     } catch (err: any) {
       console.error("Error en impresión automática:", err);
       const g = ticketInfo.group;
-      const allItems = g.orders ? g.orders.flatMap(o => o.items || []) : ((g as any).items || []);
+      const allItems = consolidateReceiptItems(g.orders ? g.orders.flatMap(o => o.items || []) : ((g as any).items || []));
       const subtotalVal = ticketInfo.subtotal !== undefined ? ticketInfo.subtotal : (g.total || ticketInfo.total);
       const feeVal = ticketInfo.cardFee !== undefined ? ticketInfo.cardFee : customRound(subtotalVal * CARD_FEE_PERCENTAGE);
       print50x60ViaSystem({
@@ -2206,8 +2227,7 @@ const safeParseDate = (timestamp: any): Date => {
 
     const toastId = toast.loading("Enviando recibo por correo...");
     try {
-      const itemsList = lastPaymentData.group.orders
-        .flatMap(o => o.items || [])
+      const itemsList = consolidateReceiptItems(lastPaymentData.group.orders.flatMap(o => o.items || []))
         .map(i => `${i.quantity}x ${i.name} ($${((i.price || 0) * (i.quantity || 1)).toFixed(0)})`)
         .join(", ");
 
@@ -5900,8 +5920,33 @@ const safeParseDate = (timestamp: any): Date => {
                     className="w-full h-12 text-xs font-black rounded-xl border-2 border-amber-300 bg-amber-50/70 hover:bg-amber-100 text-amber-900 tracking-wider flex items-center justify-center gap-2 cursor-pointer transition-all"
                     onClick={() => {
                       if (selectedGroup) {
+                        const groupForPreAccount: GroupedOrder = paymentDisposableQuantity > 0
+                          ? {
+                              ...selectedGroup,
+                              total: selectedGroup.total + disposableTotal,
+                              orders: [
+                                ...selectedGroup.orders,
+                                {
+                                  ...(selectedGroup.orders[0] || {
+                                    tableNumber: selectedGroup.displayTitle,
+                                    waiterName: selectedGroup.waiterNames[0] || 'Caja',
+                                    waiterId: auth.currentUser?.uid || 'anon',
+                                    status: 'served' as const,
+                                    createdAt: new Date().toISOString(),
+                                    updatedAt: new Date().toISOString(),
+                                    isTakeaway: selectedGroup.isTakeaway,
+                                    takeawayFee: 0,
+                                    total: disposableTotal,
+                                  }),
+                                  id: 'disposable-extra',
+                                  items: [{ productId: 'disposable', name: 'Desechable', quantity: paymentDisposableQuantity, price: disposablePrice }],
+                                  total: disposableTotal
+                                }
+                              ]
+                            }
+                          : selectedGroup;
                         setShowPaymentModal(false);
-                        setPreAccountData({ group: selectedGroup, total: finalTotal });
+                        setPreAccountData({ group: groupForPreAccount, total: selectedGroup.total + disposableTotal });
                       }
                     }}
                   >
@@ -6029,14 +6074,12 @@ const safeParseDate = (timestamp: any): Date => {
                 </div>
 
                 <div className="border-t-2 border-black pt-2 space-y-1.5 text-xs text-black">
-                  {preAccountData.group.orders.flatMap(order => 
-                    order.items.map((item, idx) => (
-                      <div key={idx} className="flex justify-between font-bold text-black">
-                        <span><strong className="font-black">{item.quantity}x</strong> {item.name}</span>
-                        <span className="font-black">{formatCurrency(item.price * item.quantity)}</span>
-                      </div>
-                    ))
-                  )}
+                  {consolidateReceiptItems(preAccountData.group.orders.flatMap(order => order.items || [])).map((item, idx) => (
+                    <div key={idx} className="flex justify-between font-bold text-black">
+                      <span><strong className="font-black">{item.quantity}x</strong> {item.name}{item.hasExtraCheese ? ' (+Q)' : ''}</span>
+                      <span className="font-black">{formatCurrency(item.price * item.quantity)}</span>
+                    </div>
+                  ))}
                 </div>
 
                 <div className="border-t-2 border-black pt-2 space-y-1 font-bold text-xs text-black">
@@ -6140,10 +6183,10 @@ const safeParseDate = (timestamp: any): Date => {
                 <div className="pt-1">
                   <p className="text-[10px] font-black uppercase text-stone-400 mb-1">Resumen de Comanda ({lastPaymentData.group.orders.flatMap(o => o.items || []).reduce((acc, i) => acc + i.quantity, 0)} items):</p>
                   <div className="max-h-24 overflow-y-auto custom-scrollbar space-y-1 pr-1">
-                    {lastPaymentData.group.orders.flatMap(o => o.items || []).map((item, idx) => (
+                    {consolidateReceiptItems(lastPaymentData.group.orders.flatMap(o => o.items || [])).map((item, idx) => (
                       <div key={idx} className="flex justify-between text-[11px]">
                         <span className="text-stone-700 font-medium truncate max-w-[180px]">
-                          {item.quantity}x {item.name}
+                          {item.quantity}x {item.name}{item.hasExtraCheese ? ' (+Q)' : ''}
                         </span>
                         <span className="font-bold text-stone-900">{formatCurrency(item.price * item.quantity)}</span>
                       </div>
@@ -6217,9 +6260,9 @@ const safeParseDate = (timestamp: any): Date => {
                     <p>MESERO: <span className="font-black">{lastPaymentData.group.waiterNames[0] || 'Atendido'}</span></p>
                   </div>
                   <div className="space-y-1.5 mb-3 text-xs text-black">
-                    {lastPaymentData.group.orders.flatMap(o => o.items || []).map((item, idx) => (
+                    {consolidateReceiptItems(lastPaymentData.group.orders.flatMap(o => o.items || [])).map((item, idx) => (
                       <div key={idx} className="flex justify-between font-bold text-black">
-                        <span><strong className="font-black">{item.quantity}x</strong> {item.name}</span>
+                        <span><strong className="font-black">{item.quantity}x</strong> {item.name}{item.hasExtraCheese ? ' (+Q)' : ''}</span>
                         <span className="font-black">{formatCurrency(item.price * item.quantity)}</span>
                       </div>
                     ))}

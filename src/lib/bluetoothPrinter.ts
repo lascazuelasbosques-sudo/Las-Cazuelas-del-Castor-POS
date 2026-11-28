@@ -1,6 +1,8 @@
 // Web Bluetooth ESC/POS Thermal Printer Service
 // Optimized thoroughly for 57mm / 58mm Thermal Bluetooth Printers (32 columns, BLE 20-byte chunks)
 
+import { consolidateReceiptItems } from "./receiptUtils";
+
 export interface BluetoothDiagnostic {
   connected: boolean;
   deviceName: string;
@@ -365,17 +367,14 @@ export async function printOrderTicket(order: {
   const ESC = '\x1B';
 
   let itemsBody = "";
-  if (order.items && Array.isArray(order.items) && order.items.length > 0) {
-    order.items.forEach(item => {
-      const fillingsStr = item.fillings && item.fillings.length > 0 ? ` [${item.fillings.join(', ')}]` : '';
+  const consolidatedItems = order.items && Array.isArray(order.items) ? consolidateReceiptItems(order.items) : [];
+  if (consolidatedItems.length > 0) {
+    consolidatedItems.forEach(item => {
       const extraStr = item.hasExtraCheese ? ' (+Queso Extra)' : '';
       const leftCol = `${item.quantity}x ${item.name}${extraStr}`;
       const rightCol = `$${((item.price || 0) * (item.quantity || 1)).toFixed(2)}`;
 
       itemsBody += format32Columns(leftCol, rightCol);
-      if (fillingsStr) {
-        itemsBody += `  ${sanitizeText(fillingsStr).slice(0, 30)}\n`;
-      }
     });
   } else {
     itemsBody = "Sin articulos desglosados\n";

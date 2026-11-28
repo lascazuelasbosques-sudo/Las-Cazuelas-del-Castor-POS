@@ -2,6 +2,7 @@
 // Supports Direct WebUSB, Web Serial, and System Driver Print (50x60mm)
 
 import { getTicketLogoUrl, getCachedRasterLogo, getCachedRasterLogoSync } from "./logoBase64";
+import { consolidateReceiptItems } from "./receiptUtils";
 
 export interface UsbPrinterDiagnostic {
   connected: boolean;
@@ -421,8 +422,9 @@ export function build52x90TicketBytes(order: {
 
   let itemsBody = "";
   let itemsSum = 0;
-  if (order.items && Array.isArray(order.items) && order.items.length > 0) {
-    order.items.forEach(item => {
+  const consolidatedItems = order.items && Array.isArray(order.items) ? consolidateReceiptItems(order.items) : [];
+  if (consolidatedItems.length > 0) {
+    consolidatedItems.forEach(item => {
       const extraStr = item.hasExtraCheese ? '+Q' : '';
       const lineTotal = (item.price || 0) * (item.quantity || 1);
       itemsSum += lineTotal;
@@ -784,8 +786,9 @@ export function print52x90ViaSystem(ticketData: {
   isPreAccount?: boolean;
 }): void {
   let itemsSum = 0;
-  const itemsList = ticketData.items && ticketData.items.length > 0 
-    ? ticketData.items.map(it => {
+  const consolidatedItems = ticketData.items && Array.isArray(ticketData.items) ? consolidateReceiptItems(ticketData.items) : [];
+  const itemsList = consolidatedItems.length > 0 
+    ? consolidatedItems.map(it => {
         const lineTotal = (it.price || 0) * (it.quantity || 1);
         itemsSum += lineTotal;
         const extraNote = it.hasExtraCheese ? ' (+Q)' : '';
