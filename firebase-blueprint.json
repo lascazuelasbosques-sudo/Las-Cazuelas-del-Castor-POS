@@ -60,15 +60,19 @@
     },
     "CashLog": {
       "title": "CashLog",
-      "description": "Registros de caja (apertura, cierre, gastos)",
+      "description": "Registros de caja (apertura, cierre, gastos, ajustes de arqueo)",
       "type": "object",
       "properties": {
-        "type": { "type": "string", "enum": ["opening", "closing", "expense", "income"] },
+        "type": { "type": "string", "enum": ["opening", "closing", "expense", "income", "audit_adjustment"] },
         "amount": { "type": "number" },
         "reason": { "type": "string" },
         "timestamp": { "type": "string", "format": "date-time" },
         "userId": { "type": "string" },
-        "userName": { "type": "string" }
+        "userName": { "type": "string" },
+        "auditId": { "type": "string" },
+        "previousAmount": { "type": "number" },
+        "newAmount": { "type": "number" },
+        "adjustmentReason": { "type": "string" }
       },
       "required": ["type", "amount", "timestamp", "userId"]
     },
@@ -83,11 +87,12 @@
     },
     "CashAudit": {
       "title": "CashAudit",
-      "description": "Arqueos de caja (aperturas y cierres verificados físicamente)",
+      "description": "Arqueos de caja (aperturas, controles parciales y cierres verificados físicamente)",
       "type": "object",
       "properties": {
-        "type": { "type": "string", "enum": ["opening", "closing"] },
+        "type": { "type": "string", "enum": ["opening", "closing", "partial"] },
         "timestamp": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
         "userId": { "type": "string" },
         "userName": { "type": "string" },
         "counts": { "type": "object" },
@@ -95,7 +100,8 @@
         "totalPhysical": { "type": "number" },
         "difference": { "type": "number" },
         "notes": { "type": "string" },
-        "status": { "type": "string", "enum": ["balanced", "shortage", "surplus"] }
+        "status": { "type": "string", "enum": ["balanced", "shortage", "surplus", "cancelled"] },
+        "adjustmentHistory": { "type": "array" }
       },
       "required": ["type", "timestamp", "userId", "totalSystem", "totalPhysical", "difference", "status"]
     },

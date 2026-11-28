@@ -87,7 +87,21 @@ export interface Order {
   movementLogs?: OrderMovementLog[];
 }
 
-export type CashLogType = 'opening' | 'closing' | 'expense' | 'income';
+export type CashLogType = 'opening' | 'closing' | 'expense' | 'income' | 'audit_adjustment';
+
+export interface CashAuditAdjustment {
+  timestamp: string;
+  userId: string;
+  userName: string;
+  previousTotal: number;
+  newTotal: number;
+  increment: number;
+  reason: string;
+  appliedToCash?: boolean;
+  priorCashSalesAtAdjustment?: number;
+  priorTotalCashBeforeAdjustment?: number;
+  recalculatedTotalCashAfterAdjustment?: number;
+}
 
 export interface CashLog {
   id: string;
@@ -108,6 +122,10 @@ export interface CashLog {
   isCreditSettlement?: boolean;
   paymentMethod?: PaymentMethod;
   transferReceiptUrl?: string;
+  auditId?: string;
+  previousAmount?: number;
+  newAmount?: number;
+  adjustmentReason?: string;
 }
 
 export interface TipLoan {

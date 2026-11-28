@@ -954,6 +954,11 @@ const safeParseDate = (timestamp: any): Date => {
   });
   const [showAdjustmentHelper, setShowAdjustmentHelper] = useState(false);
   const [customAdjustmentRaw, setCustomAdjustmentRaw] = useState('');
+  const [editingOriginalTotal, setEditingOriginalTotal] = useState<number | null>(null);
+  const [editingAuditType, setEditingAuditType] = useState<'opening' | 'closing' | 'partial' | null>(null);
+  const [editingAuditTimestamp, setEditingAuditTimestamp] = useState<string | null>(null);
+  const [auditAdjustmentReason, setAuditAdjustmentReason] = useState('');
+  const [applyAuditAdjustmentToCash, setApplyAuditAdjustmentToCash] = useState(true);
 
   const CARD_FEE_PERCENTAGE = 0.04; // 4% fee for card payments as requested
 
@@ -1837,6 +1842,8 @@ const safeParseDate = (timestamp: any): Date => {
         acc.expenses += log.amount;
       } else if (log.type === 'opening') {
         acc.opening += log.amount;
+      } else if (log.type === 'audit_adjustment') {
+        acc.auditAdjustments += log.amount;
       }
       return acc;
     }, {
@@ -1846,6 +1853,7 @@ const safeParseDate = (timestamp: any): Date => {
       creditSales: 0,
       expenses: 0,
       opening: 0,
+      auditAdjustments: 0,
       creditSettlementsCash: 0,
       creditSettlementsCard: 0,
       creditSettlementsTransfer: 0
@@ -1854,7 +1862,7 @@ const safeParseDate = (timestamp: any): Date => {
 
   // Sum the actual cash in the physical drawer for the current session (Only cash: no Tarjeta/Transferencia/Crédito)
   const totalCash = React.useMemo(() => {
-    return sessionStats.opening + sessionStats.cashSales + sessionStats.creditSettlementsCash - sessionStats.expenses;
+    return sessionStats.opening + sessionStats.auditAdjustments + sessionStats.cashSales + sessionStats.creditSettlementsCash - sessionStats.expenses;
   }, [sessionStats]);
 
   // Sum the total uncollected/pending credits across all accounts (Saldo Total de Crédito)
@@ -1866,7 +1874,21 @@ const safeParseDate = (timestamp: any): Date => {
     return cashAudits.find(audit => audit.type === 'closing' && !audit.cancelled);
   }, [cashAudits]);
 
-  const sessionOpeningCash = sessionStats.opening;
+  const todayActiveAudit = React.useMemo(() => {
+    const todayStr = new Date().toDateString();
+    const todayAudits = cashAudits.filter(
+      audit => !audit.cancelled && audit.timestamp && new Date(audit.timestamp).toDateString() === todayStr
+    );
+    return (
+      todayAudits.find(a => a.type === 'opening') ||
+      todayAudits.find(a => a.type === 'partial') ||
+      null
+    );
+  }, [cashAudits]);
+
+  const sessionBaseOpeningCash = sessionStats.opening;
+  const sessionAuditAdjustments = sessionStats.auditAdjustments;
+  const sessionOpeningCash = sessionStats.opening + sessionStats.auditAdjustments;
   const sessionCashSales = sessionStats.cashSales;
   const sessionCardSales = sessionStats.cardSales;
   const sessionTransferSales = sessionStats.transferSales;
@@ -2226,6 +2248,52 @@ const safeParseDate = (timestamp: any): Date => {
     });
   };
 
+  const handleExportMealsSpreadsheet = async () => {
+    const toastId = toast.loading("Generando catálogo de comidas y precios de la BD...");
+    try {
+      const catSnap = await getDocs(collection(db, "categories"));
+      const catsMap = new Map();
+      catSnap.docs.forEach(d => catsMap.set(d.id, d.data().name));
+
+      const prodSnap = await getDocs(collection(db, "products"));
+      const allProducts = prodSnap.docs.map(doc => ({ id: doc.id, ...doc.data() })) as any[];
+
+      const rows = [
+        ["ID Producto", "Nombre del Platillo / Comida", "Categoría", "Precio de Venta ($)", "Descripción", "Stock / Inventario", "Disponible", "Es Bebida"],
+      ];
+
+      allProducts.forEach(p => {
+        const catName = catsMap.get(p.categoryId) || "Sin Categoría";
+        rows.push([
+          p.id,
+          p.name || "",
+          catName,
+          (p.price || 0).toFixed(2),
+          p.description || "",
+          (p.stock !== undefined ? p.stock : 0).toString(),
+          p.isAvailable !== false ? "Sí" : "No",
+          p.isDrink ? "Sí" : "No"
+        ]);
+      });
+
+      const csvContent = "\uFEFF" + rows.map(e => e.map(val => `"${(val || "").toString().replace(/"/g, '""')}"`).join(",")).join("\n");
+      const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `catalogo_comidas_y_precios_bd_${new Date().toISOString().split('T')[0]}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+
+      toast.success("Catálogo de comidas y precios exportado correctamente", { id: toastId });
+    } catch (error) {
+      console.error("Catalog export error:", error);
+      toast.error("Error al exportar catálogo de comidas", { id: toastId });
+    }
+  };
+
   const generatePdf = (elementId: string, filename: string) => {
     try {
       const element = document.getElementById(elementId);
@@ -2331,6 +2399,8 @@ const safeParseDate = (timestamp: any): Date => {
       acc.expenses += log.amount;
     } else if (log.type === 'opening') {
       acc.opening = log.amount;
+    } else if (log.type === 'audit_adjustment') {
+      acc.opening += log.amount;
     }
     return acc;
   }, { 
@@ -2706,13 +2776,64 @@ const safeParseDate = (timestamp: any): Date => {
 
   const [editingAuditId, setEditingAuditId] = useState<string | null>(null);
 
+  const createEmptyAuditCounts = () => {
+    const empty: Record<string, number> = {};
+    DENOMINATIONS.forEach(d => { empty[d.id] = 0; });
+    return empty;
+  };
+
+  const resetAuditModalForm = (targetType?: 'opening' | 'closing' | 'partial') => {
+    setEditingAuditId(null);
+    setEditingOriginalTotal(null);
+    setEditingAuditType(null);
+    setEditingAuditTimestamp(null);
+    setAuditAdjustmentReason('');
+    setApplyAuditAdjustmentToCash(true);
+    setAuditNotes('');
+    setShowAdjustmentHelper(false);
+    setCustomAdjustmentRaw('');
+    setAuditCounts(createEmptyAuditCounts());
+    setAuditType(targetType || (sessionOpeningCash === 0 ? 'opening' : 'partial'));
+  };
+
   const handleEditAudit = (audit: any) => {
     setAuditType(audit.type);
-    setAuditCounts(audit.counts || {});
+    setAuditCounts({
+      ...createEmptyAuditCounts(),
+      ...(audit.counts || {})
+    });
     setAuditNotes(audit.notes || "");
     setEditingAuditId(audit.id);
+    setEditingOriginalTotal(Number(audit.totalPhysical || 0));
+    setEditingAuditType(audit.type);
+    setEditingAuditTimestamp(audit.timestamp || null);
+    setAuditAdjustmentReason('');
+    setApplyAuditAdjustmentToCash(audit.type !== 'closing');
+    setShowAdjustmentHelper(audit.type === 'opening');
+    setCustomAdjustmentRaw('');
     setShowAuditModal(true);
   };
+
+  const openAuditModal = () => {
+    if (todayActiveAudit) {
+      handleEditAudit(todayActiveAudit);
+    } else {
+      resetAuditModalForm(sessionOpeningCash === 0 ? 'opening' : 'partial');
+      setShowAuditModal(true);
+    }
+  };
+
+  useEffect(() => {
+    if (!isPC) return;
+    const handleAuditShortcut = (e: KeyboardEvent) => {
+      if (e.altKey && !e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        openAuditModal();
+      }
+    };
+    window.addEventListener('keydown', handleAuditShortcut);
+    return () => window.removeEventListener('keydown', handleAuditShortcut);
+  }, [isPC, todayActiveAudit, sessionOpeningCash]);
 
   const handleDeleteAudit = async (auditId: string) => {
     setCancelReasonText("");
@@ -2761,9 +2882,22 @@ const safeParseDate = (timestamp: any): Date => {
     if (!auth.currentUser) return;
 
     const physicalTotal = calculatePhysicalTotal(auditCounts);
+    const isEditing = Boolean(editingAuditId);
+    const auditDelta = isEditing && editingOriginalTotal !== null ? Number((physicalTotal - editingOriginalTotal).toFixed(2)) : 0;
+    const hasAuditDelta = isEditing && Math.abs(auditDelta) >= 0.01;
+
+    if (hasAuditDelta && !auditAdjustmentReason.trim()) {
+      toast.error("Por favor ingresa el motivo del incremento o ajuste en el arqueo.");
+      return;
+    }
+
+    const shouldApplyCashAdjustment = hasAuditDelta && applyAuditAdjustmentToCash && auditType !== 'closing';
+    const projectedTotalCash = Number((totalCash + (shouldApplyCashAdjustment ? auditDelta : 0)).toFixed(2));
+    const projectedOpeningCash = Number((sessionOpeningCash + (shouldApplyCashAdjustment ? auditDelta : 0)).toFixed(2));
+
     const expectedTotal = auditType === 'opening' 
       ? (lastClosingAudit ? lastClosingAudit.totalPhysical : 0) 
-      : totalCash;
+      : projectedTotalCash;
     const difference = physicalTotal - expectedTotal;
 
     const toastId = toast.loading("Guardando arqueo de caja...");
@@ -2773,21 +2907,47 @@ const safeParseDate = (timestamp: any): Date => {
         (sessionStats.creditSettlementsCard || 0) + 
         (sessionStats.creditSettlementsTransfer || 0);
 
+      const nowIso = new Date().toISOString();
+      let finalNotes = auditNotes.trim();
+      let adjustmentRecord: any = null;
+
+      if (hasAuditDelta && editingOriginalTotal !== null) {
+        const timeLabel = new Date(nowIso).toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' });
+        const deltaSign = auditDelta >= 0 ? '+' : '-';
+        const adjustmentLine = `[Ajuste ${timeLabel}] ${deltaSign}${formatCurrency(Math.abs(auditDelta))} (De ${formatCurrency(editingOriginalTotal)} a ${formatCurrency(physicalTotal)}) - Motivo: ${auditAdjustmentReason.trim()}`;
+        finalNotes = finalNotes ? `${finalNotes}\n${adjustmentLine}` : adjustmentLine;
+
+        adjustmentRecord = {
+          timestamp: nowIso,
+          userId: auth.currentUser?.uid || "anon",
+          userName: auth.currentUser?.displayName || auth.currentUser?.email || "Usuario",
+          previousTotal: editingOriginalTotal,
+          newTotal: physicalTotal,
+          increment: auditDelta,
+          reason: auditAdjustmentReason.trim(),
+          appliedToCash: shouldApplyCashAdjustment,
+          priorCashSalesAtAdjustment: sessionCashSales + (sessionStats.creditSettlementsCash || 0),
+          priorTotalCashBeforeAdjustment: totalCash,
+          recalculatedTotalCashAfterAdjustment: projectedTotalCash
+        };
+      }
+
       const auditData = {
         type: auditType,
-        timestamp: new Date().toISOString(),
+        timestamp: isEditing && editingAuditTimestamp ? editingAuditTimestamp : nowIso,
+        updatedAt: nowIso,
         userId: auth.currentUser?.uid || "anon",
         userName: auth.currentUser?.displayName || auth.currentUser?.email || "Usuario",
         counts: auditCounts,
         totalSystem: expectedTotal,
         totalPhysical: physicalTotal,
         difference: difference,
-        notes: auditNotes.trim(),
+        notes: finalNotes,
         status: Math.abs(difference) < 0.01 ? 'balanced' : (difference < 0 ? 'shortage' : 'surplus'),
         // Detailed fields for closing audit/reports:
         totalIncomeEntered: totalDirectIncome,
-        cashInRegisterExpected: totalCash,
-        cashOpeningIngress: sessionOpeningCash,
+        cashInRegisterExpected: projectedTotalCash,
+        cashOpeningIngress: projectedOpeningCash,
         cashExpensesEgress: sessionExpenses,
       };
 
@@ -2795,12 +2955,39 @@ const safeParseDate = (timestamp: any): Date => {
       if (editingAuditId) {
         await updateDoc(doc(db, "cashAudits", editingAuditId), {
           ...auditData,
+          ...(adjustmentRecord ? { adjustmentHistory: arrayUnion(adjustmentRecord) } : {}),
           ...(auditType === 'opening' ? {
             openingDifference: difference,
             previousClosingAmount: lastClosingAudit ? lastClosingAudit.totalPhysical : null
           } : {})
         });
-        toast.success("Arqueo actualizado", { id: toastId });
+
+        if (shouldApplyCashAdjustment && editingOriginalTotal !== null) {
+          const priorCashInflow = sessionCashSales + (sessionStats.creditSettlementsCash || 0);
+          const hasPriorActivity = priorCashInflow > 0 || sessionExpenses > 0;
+          const priorInfo = hasPriorActivity
+            ? ` (Ventas previas en efectivo: ${formatCurrency(priorCashInflow)}${sessionExpenses > 0 ? `, Gastos: ${formatCurrency(sessionExpenses)}` : ''} | Caja recalculada: ${formatCurrency(projectedTotalCash)})`
+            : '';
+          const deltaLabel = `${auditDelta >= 0 ? '+' : '-'}${formatCurrency(Math.abs(auditDelta))}`;
+          const adjustmentLogData = {
+            type: 'audit_adjustment' as const,
+            amount: auditDelta,
+            reason: `Ajuste Arqueo del Día (${deltaLabel}) - Motivo: ${auditAdjustmentReason.trim()}${priorInfo}`,
+            timestamp: nowIso,
+            userId: auth.currentUser?.uid || "anon",
+            userName: auth.currentUser?.displayName || auth.currentUser?.email || "Usuario",
+            paymentMethod: 'cash' as const,
+            auditId: editingAuditId,
+            previousAmount: editingOriginalTotal,
+            newAmount: physicalTotal,
+            adjustmentReason: auditAdjustmentReason.trim()
+          };
+          const docRefAdj = await addDoc(collection(db, "cashLogs"), adjustmentLogData);
+          sendMovementNotification({ id: docRefAdj.id, ...adjustmentLogData });
+          toast.success(`Arqueo ajustado (${deltaLabel}). Efectivo en caja recalculado: ${formatCurrency(projectedTotalCash)}`, { id: toastId });
+        } else {
+          toast.success("Arqueo actualizado", { id: toastId });
+        }
       } else {
         const lastClosingAmount = lastClosingAudit ? lastClosingAudit.totalPhysical : null;
         const openingDifference = difference;
@@ -2833,8 +3020,8 @@ const safeParseDate = (timestamp: any): Date => {
           const openingData = {
             type: 'opening',
             amount: physicalTotal,
-            reason: `Arqueo de Apertura - Caja iniciada con ${formatCurrency(physicalTotal)}. ${differenceText}${auditNotes.trim() ? ` Notas: ${auditNotes.trim()}` : ''}`,
-            timestamp: new Date().toISOString(),
+            reason: `Arqueo de Apertura - Caja iniciada con ${formatCurrency(physicalTotal)}. ${differenceText}${finalNotes ? ` Notas: ${finalNotes}` : ''}`,
+            timestamp: nowIso,
             userId: auth.currentUser?.uid || "anon",
             userName: auth.currentUser?.displayName || auth.currentUser?.email || "Usuario",
             openingDifference: openingDifference,
@@ -2848,8 +3035,8 @@ const safeParseDate = (timestamp: any): Date => {
           const closingData = {
             type: 'closing',
             amount: physicalTotal,
-            reason: `Arqueo de Cierre - Efectivo Esperado: ${formatCurrency(expectedTotal)}, Efectivo Físico: ${formatCurrency(physicalTotal)} (${difference < 0 ? 'FALTANTE' : 'SOBRANTE'}: ${formatCurrency(difference)}). Notas: ${auditNotes.trim() || 'Sin notas.'}`,
-            timestamp: new Date().toISOString(),
+            reason: `Arqueo de Cierre - Efectivo Esperado: ${formatCurrency(expectedTotal)}, Efectivo Físico: ${formatCurrency(physicalTotal)} (${difference < 0 ? 'FALTANTE' : 'SOBRANTE'}: ${formatCurrency(difference)}). Notas: ${finalNotes || 'Sin notas.'}`,
+            timestamp: nowIso,
             userId: auth.currentUser?.uid || "anon",
             userName: auth.currentUser?.displayName || auth.currentUser?.email || "Usuario"
           };
@@ -2870,29 +3057,19 @@ const safeParseDate = (timestamp: any): Date => {
         totalPhysical: physicalTotal,
         totalSystem: expectedTotal,
         difference: difference,
-        notes: auditNotes.trim(),
+        notes: finalNotes,
         openingDifference: difference,
         previousClosingAmount: lastClosingAudit ? lastClosingAudit.totalPhysical : null,
         totalIncomeEntered: totalDirectIncome,
-        cashInRegisterExpected: totalCash,
-        cashOpeningIngress: sessionOpeningCash,
+        cashInRegisterExpected: projectedTotalCash,
+        cashOpeningIngress: projectedOpeningCash,
         cashExpensesEgress: sessionExpenses,
       };
 
       triggerPrintCashAudit(auditReceiptPayload);
 
       setShowAuditModal(false);
-      setEditingAuditId(null);
-
-      // Reset states
-      setAuditNotes('');
-      setShowAdjustmentHelper(false);
-      setCustomAdjustmentRaw('');
-      setAuditCounts(prev => {
-        const reset: Record<string, number> = {};
-        DENOMINATIONS.forEach(d => { reset[d.id] = 0; });
-        return reset;
-      });
+      resetAuditModalForm();
     } catch (error) {
       console.error("Error saving cash audit:", error);
       toast.error("Error al guardar el arqueo de caja", { id: toastId });
@@ -3001,15 +3178,21 @@ const safeParseDate = (timestamp: any): Date => {
         <div className="flex gap-2 w-full sm:w-auto overflow-x-auto no-scrollbar pb-1">
           <Button 
             variant="outline" 
+            className="flex-1 sm:flex-none gap-2 h-10 md:h-11 text-xs bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border-emerald-200 shadow-sm whitespace-nowrap cursor-pointer font-bold"
+            onClick={handleExportMealsSpreadsheet}
+            title="Descargar todas las comidas registradas en Excel/CSV"
+          >
+            <DownloadCloud size={17} className="text-emerald-600" />
+            <span>Comidas y Precios</span>
+          </Button>
+          <Button 
+            variant="outline" 
             className="flex-1 sm:flex-none gap-2 h-10 md:h-11 text-xs bg-white text-purple-700 hover:bg-purple-50 hover:text-purple-805 border-purple-100 shadow-sm whitespace-nowrap cursor-pointer font-bold"
-            onClick={() => {
-              // Default to 'opening' if opening cash is 0, otherwise 'partial'
-              setAuditType(sessionOpeningCash === 0 ? 'opening' : 'partial');
-              setShowAuditModal(true);
-            }}
+            onClick={openAuditModal}
+            title={todayActiveAudit ? "Abrir y editar arqueo del día" : "Abrir arqueo de caja"}
           >
             <Calculator size={17} />
-            <span>Arqueo</span>
+            <span>{todayActiveAudit ? 'Arqueo del Día' : 'Arqueo'}</span>
             {isPC && <span className="hidden xl:inline text-[9px] font-mono text-purple-500 bg-purple-50 px-1 py-0.5 rounded border border-purple-100">Alt+A</span>}
           </Button>
           <Button 
@@ -3780,9 +3963,10 @@ const safeParseDate = (timestamp: any): Date => {
                             "w-10 h-10 rounded-xl flex items-center justify-center shrink-0",
                             log.type === 'expense' ? "bg-red-50 text-red-600" : 
                             log.type === 'income' ? "bg-green-50 text-mex-green" :
+                            log.type === 'audit_adjustment' ? "bg-purple-50 text-purple-700" :
                             "bg-stone-50 text-stone-600"
                           )}>
-                            {log.type === 'expense' ? <TrendingDown size={18} /> : <TrendingUp size={18} />}
+                            {log.type === 'expense' ? <TrendingDown size={18} /> : log.type === 'audit_adjustment' ? <Calculator size={18} /> : <TrendingUp size={18} />}
                           </div>
                           <div className="min-w-0">
                             <p className={cn("text-xs font-bold truncate pr-2", log.cancelled && "line-through text-stone-400")}>
@@ -3791,12 +3975,14 @@ const safeParseDate = (timestamp: any): Date => {
                             <div className="flex items-center gap-2 mt-1">
                               <span className={cn(
                                 "text-[9px] font-black px-1.5 py-0.5 rounded uppercase tracking-widest",
+                                log.type === 'audit_adjustment' ? "bg-purple-100 text-purple-700" :
                                 log.paymentMethod === 'card' ? "bg-blue-50 text-blue-600" :
                                 log.paymentMethod === 'transfer' ? "bg-purple-50 text-purple-600" :
                                 log.paymentMethod === 'credit' ? "bg-rose-50 text-rose-600" :
                                 "bg-mex-green/10 text-mex-green"
                               )}>
-                                {log.paymentMethod === 'card' ? 'Tarjeta' : 
+                                {log.type === 'audit_adjustment' ? 'Ajuste Arqueo' :
+                                 log.paymentMethod === 'card' ? 'Tarjeta' : 
                                  log.paymentMethod === 'transfer' ? 'Transfer' :
                                  log.paymentMethod === 'credit' ? 'Crédito' : 'Efectivo'}
                               </span>
@@ -3809,9 +3995,9 @@ const safeParseDate = (timestamp: any): Date => {
                         <div className="flex items-center gap-3">
                           <p className={cn(
                             "text-lg font-black font-serif tabular-nums",
-                            log.type === 'expense' ? "text-red-600" : "text-mex-green"
+                            (log.type === 'expense' || log.amount < 0) ? "text-red-600" : log.type === 'audit_adjustment' ? "text-purple-700" : "text-mex-green"
                           )}>
-                            {log.type === 'expense' ? '-' : '+'}{formatCurrency(log.amount)}
+                            {(log.type === 'expense' || log.amount < 0) ? '-' : '+'}{formatCurrency(Math.abs(log.amount))}
                           </p>
                           {!log.cancelled && (
                             <div className="flex gap-1">
@@ -3939,16 +4125,23 @@ const safeParseDate = (timestamp: any): Date => {
                     log.cancelled ? "bg-stone-100 text-stone-400 border border-stone-200/60" :
                     log.type === 'expense' ? "bg-red-50 text-red-600 border border-red-100" : 
                     log.type === 'income' ? "bg-green-50 text-mex-green border border-green-100" :
+                    log.type === 'audit_adjustment' ? "bg-purple-50 text-purple-700 border border-purple-200" :
                     "bg-blue-50 text-blue-600 border border-blue-100"
                   )}>
                     {log.cancelled ? <X size={20} /> :
                      log.type === 'expense' ? <TrendingDown size={22} /> : 
                      log.type === 'income' ? <TrendingUp size={22} /> : 
+                     log.type === 'audit_adjustment' ? <Calculator size={22} /> :
                      <DollarSign size={22} />}
                   </div>
                   <div className="min-w-0">
                     <p className={cn("text-sm font-bold leading-tight pr-4", log.cancelled ? "text-stone-400 line-through" : "text-stone-800")}>
                       {log.reason}
+                      {log.type === 'audit_adjustment' && !log.cancelled && (
+                        <span className="ml-2 inline-flex items-center px-1.5 py-0.5 rounded text-[8px] font-extrabold uppercase tracking-widest leading-none border bg-purple-100 text-purple-700 border-purple-200">
+                          AJUSTE DE ARQUEO
+                        </span>
+                      )}
                       {log.cancelled && (
                         <span className={cn(
                           "ml-2 inline-flex items-center px-1.5 py-0.5 rounded text-[8px] font-extrabold uppercase tracking-widest leading-none border",
@@ -4005,9 +4198,9 @@ const safeParseDate = (timestamp: any): Date => {
                 <div className="flex items-center justify-between sm:justify-end gap-4 shrink-0 pl-16 sm:pl-0">
                   <p className={cn(
                     "text-lg font-black font-serif",
-                    log.cancelled ? "text-stone-400 line-through" : (log.type === 'expense' ? "text-red-600" : "text-mex-green")
+                    log.cancelled ? "text-stone-400 line-through" : (log.type === 'expense' || log.amount < 0) ? "text-red-600" : log.type === 'audit_adjustment' ? "text-purple-700" : "text-mex-green"
                   )}>
-                    {log.type === 'expense' ? '-' : '+'}{formatCurrency(log.amount)}
+                    {(log.type === 'expense' || log.amount < 0) ? '-' : '+'}{formatCurrency(Math.abs(log.amount))}
                   </p>
                   <div className="flex gap-1 opacity-100 transition-opacity">
                     {!log.cancelled && (
@@ -4191,33 +4384,44 @@ const safeParseDate = (timestamp: any): Date => {
 
           {/* Sub-tabs inside Reports */}
           <div className="flex flex-col gap-4 bg-white rounded-3xl p-4 md:p-6 shadow-sm border border-stone-100">
-            <div className="flex border-b border-stone-150 pb-2 overflow-x-auto no-scrollbar gap-1">
-              {([
-                { id: 'summary', label: 'Resumen General', icon: BarChart3 },
-                { id: 'daily', label: 'Historial por Día', icon: Calendar },
-                { id: 'weekly', label: 'Historial por Semana', icon: TrendingUp },
-                { id: 'monthly', label: 'Historial por Mes', icon: History },
-                { id: 'detailed', label: 'Flujo de Caja Detallado', icon: Receipt },
-              ] as const).map(tab => {
-                const Icon = tab.icon;
-                return (
-                  <button
-                    key={tab.id}
-                    id={`subtab-${tab.id}`}
-                    type="button"
-                    onClick={() => setActiveReportTab(tab.id)}
-                    className={cn(
-                      "flex items-center gap-2 px-4 py-2 text-xs font-black uppercase rounded-xl tracking-wider transition-all cursor-pointer shrink-0 whitespace-nowrap",
-                      activeReportTab === tab.id
-                        ? "bg-stone-900 text-white shadow-sm"
-                        : "text-stone-500 hover:text-stone-750 hover:bg-stone-100/50"
-                    )}
-                  >
-                    <Icon size={14} />
-                    {tab.label}
-                  </button>
-                );
-              })}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-stone-150">
+              <div className="flex border-b sm:border-b-0 border-stone-150 pb-2 sm:pb-0 overflow-x-auto no-scrollbar gap-1">
+                {([
+                  { id: 'summary', label: 'Resumen General', icon: BarChart3 },
+                  { id: 'daily', label: 'Historial por Día', icon: Calendar },
+                  { id: 'weekly', label: 'Historial por Semana', icon: TrendingUp },
+                  { id: 'monthly', label: 'Historial por Mes', icon: History },
+                  { id: 'detailed', label: 'Flujo de Caja Detallado', icon: Receipt },
+                ] as const).map(tab => {
+                  const Icon = tab.icon;
+                  return (
+                    <button
+                      key={tab.id}
+                      id={`subtab-${tab.id}`}
+                      type="button"
+                      onClick={() => setActiveReportTab(tab.id)}
+                      className={cn(
+                        "flex items-center gap-2 px-4 py-2 text-xs font-black uppercase rounded-xl tracking-wider transition-all cursor-pointer shrink-0 whitespace-nowrap",
+                        activeReportTab === tab.id
+                          ? "bg-stone-900 text-white shadow-sm"
+                          : "text-stone-500 hover:text-stone-750 hover:bg-stone-100/50"
+                      )}
+                    >
+                      <Icon size={14} />
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <Button
+                variant="outline"
+                type="button"
+                className="gap-2 text-[10px] h-9 px-3 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border-emerald-200 cursor-pointer shadow-xs font-black uppercase tracking-wider rounded-xl flex items-center justify-center shrink-0"
+                onClick={handleExportMealsSpreadsheet}
+              >
+                <DownloadCloud size={14} className="text-emerald-600" />
+                Catálogo de Comidas y Precios (Excel)
+              </Button>
             </div>
 
             {/* Yesterday's Duplicates Detector and Resolution Panel */}
@@ -4786,17 +4990,24 @@ const safeParseDate = (timestamp: any): Date => {
                           log.cancelled ? "bg-stone-100 text-stone-400 border border-stone-200/60" :
                           log.type === 'expense' ? "bg-red-50 text-red-650 border border-red-100" : 
                           log.type === 'income' ? "bg-green-50 text-mex-green border border-green-100" :
+                          log.type === 'audit_adjustment' ? "bg-purple-50 text-purple-700 border border-purple-200" :
                           "bg-blue-50 text-blue-600 border border-blue-100"
                         )}>
                           {log.cancelled ? <X size={20} /> :
                            log.type === 'expense' ? <TrendingDown size={22} /> : 
                            log.type === 'income' ? <TrendingUp size={22} /> : 
+                           log.type === 'audit_adjustment' ? <Calculator size={22} /> :
                            <DollarSign size={22} />}
                         </div>
                         <div className="min-w-0">
                           {/* ENLARGED FONT: changed from text-sm to text-base for improved readability! */}
                           <p className={cn("text-base font-bold leading-tight pr-4 text-stone-850", log.cancelled ? "text-stone-400 line-through" : "")}>
                             {log.reason}
+                            {log.type === 'audit_adjustment' && !log.cancelled && (
+                              <span className="ml-2 inline-flex items-center px-1.5 py-0.5 rounded text-[8px] font-extrabold uppercase tracking-widest leading-none border bg-purple-100 text-purple-700 border-purple-200">
+                                AJUSTE DE ARQUEO
+                              </span>
+                            )}
                             {log.cancelled && (
                               <span className={cn(
                                 "ml-2 inline-flex items-center px-1.5 py-0.5 rounded text-[8px] font-extrabold uppercase tracking-widest leading-none border",
@@ -4843,9 +5054,9 @@ const safeParseDate = (timestamp: any): Date => {
                         {/* ENLARGED PRICE FONT CODE (text-xl instead of text-lg) */}
                         <p className={cn(
                           "text-xl font-extrabold font-serif",
-                          log.cancelled ? "text-stone-400 line-through" : (log.type === 'expense' ? "text-red-650" : "text-mex-green")
+                          log.cancelled ? "text-stone-400 line-through" : (log.type === 'expense' || log.amount < 0) ? "text-red-650" : log.type === 'audit_adjustment' ? "text-purple-700" : "text-mex-green"
                         )}>
-                          {log.type === 'expense' ? '-' : '+'}{formatCurrency(log.amount)}
+                          {(log.type === 'expense' || log.amount < 0) ? '-' : '+'}{formatCurrency(Math.abs(log.amount))}
                         </p>
                         <div className="flex gap-1">
                           {!log.cancelled && (
@@ -6413,21 +6624,44 @@ const safeParseDate = (timestamp: any): Date => {
       )}
 
       {/* Audit Modal (Arqueo de Caja) */}
-      {showAuditModal && (
+      {showAuditModal && (() => {
+        const currentPhysicalTotal = calculatePhysicalTotal(auditCounts);
+        const isEditingAudit = Boolean(editingAuditId);
+        const auditDelta = isEditingAudit && editingOriginalTotal !== null
+          ? Number((currentPhysicalTotal - editingOriginalTotal).toFixed(2))
+          : 0;
+        const hasAuditDelta = isEditingAudit && Math.abs(auditDelta) >= 0.01;
+        const shouldApplyAdjustmentToCash = hasAuditDelta && applyAuditAdjustmentToCash && auditType !== 'closing';
+        const projectedTotalCash = Number((totalCash + (shouldApplyAdjustmentToCash ? auditDelta : 0)).toFixed(2));
+        const priorCashInflow = sessionCashSales + (sessionStats.creditSettlementsCash || 0);
+        const hasPriorCashMovements = priorCashInflow > 0 || sessionExpenses > 0;
+        const handleSwitchAuditType = (nextType: 'opening' | 'partial' | 'closing') => {
+          if (isEditingAudit && editingAuditType && editingAuditType !== nextType) {
+            resetAuditModalForm(nextType);
+            toast(`Cambiado a nuevo arqueo: ${nextType === 'closing' ? 'Fin de Jornada (Cierre)' : nextType === 'opening' ? 'Apertura' : 'Control Parcial'}`);
+          } else {
+            setAuditType(nextType);
+          }
+        };
+
+        return (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-[150] p-4 backdrop-blur-sm">
           <Card className="w-full max-w-3xl rounded-[2rem] shadow-2xl bg-white overflow-hidden max-h-[90vh] flex flex-col">
             <CardHeader className="bg-purple-700 text-white p-6 shrink-0 flex flex-row items-center justify-between">
               <div>
                 <h3 className="text-2xl font-serif flex items-center gap-2">
                   <Calculator size={24} />
-                  Arqueo de Caja
+                  {isEditingAudit ? 'Editar / Ajustar Arqueo del Día' : 'Arqueo de Caja'}
                 </h3>
                 <p className="text-[10.5px] text-purple-100 font-bold uppercase tracking-widest mt-0.5">
                   Turno/Jornada: {new Date().toLocaleDateString('es-MX', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}
                 </p>
               </div>
               <button 
-                onClick={() => setShowAuditModal(false)}
+                onClick={() => {
+                  setShowAuditModal(false);
+                  resetAuditModalForm();
+                }}
                 className="p-2 hover:bg-white/10 rounded-full transition-colors text-white cursor-pointer"
               >
                 <X size={20} />
@@ -6435,6 +6669,50 @@ const safeParseDate = (timestamp: any): Date => {
             </CardHeader>
             
             <CardContent className="p-6 overflow-y-auto space-y-6 no-scrollbar">
+              {/* Active Daily Audit Mode Banner */}
+              {isEditingAudit ? (
+                <div className="bg-purple-50 border border-purple-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[9px] font-black bg-purple-700 text-white uppercase tracking-widest">
+                        Arqueo del Día Cargado
+                      </span>
+                      <span className="text-[10px] font-bold text-purple-700 uppercase">
+                        {editingAuditType === 'opening' ? 'Apertura' : editingAuditType === 'closing' ? 'Cierre' : 'Control Parcial'}
+                      </span>
+                      {editingAuditTimestamp && (
+                        <span className="text-[10px] text-stone-500 font-mono">
+                          • {new Date(editingAuditTimestamp).toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-stone-700 font-semibold">
+                      Monto guardado anterior: <span className="font-black text-purple-800">{formatCurrency(editingOriginalTotal || 0)}</span>. Puedes modificar billetes/monedas si ingresaste más dinero y registrar el motivo.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => resetAuditModalForm(sessionOpeningCash > 0 ? 'closing' : 'opening')}
+                    className="px-3.5 py-2 rounded-xl bg-white hover:bg-purple-100 text-purple-700 border border-purple-200 text-[10px] font-black uppercase tracking-wider shrink-0 cursor-pointer shadow-xs transition-all"
+                  >
+                    + Nuevo Arqueo / Cierre
+                  </button>
+                </div>
+              ) : todayActiveAudit ? (
+                <div className="bg-indigo-50/70 border border-indigo-200 rounded-2xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <p className="text-xs text-indigo-900 font-semibold">
+                    Existe un arqueo registrado hoy por <span className="font-black">{formatCurrency(todayActiveAudit.totalPhysical)}</span>.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => handleEditAudit(todayActiveAudit)}
+                    className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black uppercase tracking-wider shrink-0 cursor-pointer shadow-xs transition-all"
+                  >
+                    📥 Cargar Arqueo del Día
+                  </button>
+                </div>
+              ) : null}
+
               {/* Type Selection */}
               <div className="space-y-2">
                 <label className="text-[10px] font-black text-stone-400 uppercase tracking-widest px-1">
@@ -6443,7 +6721,7 @@ const safeParseDate = (timestamp: any): Date => {
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <button
                     type="button"
-                    onClick={() => setAuditType('opening')}
+                    onClick={() => handleSwitchAuditType('opening')}
                     className={cn(
                       "px-4 py-3 rounded-xl text-[10px] font-black uppercase tracking-widest border-2 transition-all flex flex-col items-center justify-center gap-1 cursor-pointer",
                       auditType === 'opening' 
@@ -6456,7 +6734,7 @@ const safeParseDate = (timestamp: any): Date => {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setAuditType('partial')}
+                    onClick={() => handleSwitchAuditType('partial')}
                     className={cn(
                       "px-4 py-3 rounded-xl text-[10px] font-black uppercase tracking-widest border-2 transition-all flex flex-col items-center justify-center gap-1 cursor-pointer",
                       auditType === 'partial' 
@@ -6469,7 +6747,7 @@ const safeParseDate = (timestamp: any): Date => {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setAuditType('closing')}
+                    onClick={() => handleSwitchAuditType('closing')}
                     className={cn(
                       "px-4 py-3 rounded-xl text-[10px] font-black uppercase tracking-widest border-2 transition-all flex flex-col items-center justify-center gap-1 cursor-pointer",
                       auditType === 'closing' 
@@ -6488,10 +6766,127 @@ const safeParseDate = (timestamp: any): Date => {
                 </p>
               </div>
 
-              {/* Day Before Loader / Adjustment helper for Opening Audit */}
-              {auditType === 'opening' && (
+              {/* Increment / Reason & Cash Recalculation Card (when editing an existing audit) */}
+              {isEditingAudit && (
+                <div className={cn(
+                  "rounded-2xl p-4.5 border space-y-4 shadow-sm transition-all",
+                  hasAuditDelta 
+                    ? (auditDelta > 0 ? "bg-emerald-50/70 border-emerald-200" : "bg-rose-50/70 border-rose-200")
+                    : "bg-stone-50/80 border-stone-200"
+                )}>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <p className="text-[10px] font-black uppercase tracking-widest text-stone-600 flex items-center gap-1.5">
+                        <span>💱</span> Registro de Incremento / Ajuste en Arqueo
+                      </p>
+                      <p className="text-[11px] text-stone-500 mt-0.5">
+                        Ajusta las denominaciones abajo o usa la carga rápida para agregar más dinero al arqueo.
+                      </p>
+                    </div>
+                    {auditType !== 'opening' && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAdjustmentHelper(!showAdjustmentHelper)}
+                        className="px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider bg-white border border-purple-200 text-purple-700 hover:bg-purple-50 cursor-pointer shrink-0"
+                      >
+                        ⚙️ {showAdjustmentHelper ? 'Ocultar Carga Rápida' : 'Agregar / Retirar Monto'}
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="bg-white p-3 rounded-xl border border-stone-200/70">
+                      <span className="text-[9px] font-extrabold text-stone-400 uppercase block">Arqueo Anterior</span>
+                      <span className="text-base font-black text-stone-700 font-mono">{formatCurrency(editingOriginalTotal || 0)}</span>
+                    </div>
+                    <div className="bg-white p-3 rounded-xl border border-stone-200/70">
+                      <span className="text-[9px] font-extrabold text-stone-400 uppercase block">Nuevo Total Contado</span>
+                      <span className="text-base font-black text-purple-700 font-mono">{formatCurrency(currentPhysicalTotal)}</span>
+                    </div>
+                    <div className={cn(
+                      "p-3 rounded-xl border",
+                      !hasAuditDelta ? "bg-white border-stone-200/70" :
+                      auditDelta > 0 ? "bg-emerald-100/70 border-emerald-300" : "bg-rose-100/70 border-rose-300"
+                    )}>
+                      <span className="text-[9px] font-extrabold text-stone-500 uppercase block">Incremento / Ajuste</span>
+                      <span className={cn(
+                        "text-base font-black font-mono",
+                        !hasAuditDelta ? "text-stone-500" : auditDelta > 0 ? "text-emerald-700" : "text-rose-700"
+                      )}>
+                        {auditDelta > 0 ? '+' : auditDelta < 0 ? '-' : ''}{formatCurrency(Math.abs(auditDelta))}
+                      </span>
+                    </div>
+                  </div>
+
+                  {hasPriorCashMovements && auditType !== 'closing' && (
+                    <div className="bg-white/90 p-3.5 rounded-xl border border-emerald-200/80 space-y-1.5">
+                      <p className="text-[10px] font-black uppercase tracking-wider text-emerald-800 flex items-center gap-1.5">
+                        <span>🧮</span> Recálculo de Dinero en Caja con Ventas Previas
+                      </p>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-stone-600">
+                        <span>
+                          Ventas previas en efectivo: <strong className="text-mex-green">+{formatCurrency(priorCashInflow)}</strong>
+                          {sessionExpenses > 0 && (
+                            <> • Gastos previos: <strong className="text-red-600">-{formatCurrency(sessionExpenses)}</strong></>
+                          )}
+                        </span>
+                        <span className="font-bold">
+                          Caja actual: <span className="text-stone-800">{formatCurrency(totalCash)}</span>
+                          {hasAuditDelta && shouldApplyAdjustmentToCash && (
+                            <> → Recalculado: <strong className="text-emerald-700 text-sm">{formatCurrency(projectedTotalCash)}</strong></>
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {hasAuditDelta && auditType !== 'closing' && (
+                    <label className="flex items-start gap-2.5 cursor-pointer bg-white/80 p-3 rounded-xl border border-stone-200/80">
+                      <input
+                        type="checkbox"
+                        checked={applyAuditAdjustmentToCash}
+                        onChange={(e) => setApplyAuditAdjustmentToCash(e.target.checked)}
+                        className="mt-0.5 w-4 h-4 accent-purple-700 rounded cursor-pointer"
+                      />
+                      <span className="text-xs font-semibold text-stone-700 leading-snug">
+                        Aplicar incremento (<strong className="text-purple-700">{auditDelta >= 0 ? '+' : '-'}{formatCurrency(Math.abs(auditDelta))}</strong>) al <strong>Efectivo en Caja</strong> manteniendo las ventas previas del turno
+                      </span>
+                    </label>
+                  )}
+
+                  {hasAuditDelta && (
+                    <div className="space-y-1.5">
+                      <label className="text-[10px] font-black text-stone-600 uppercase tracking-widest px-1 block">
+                        Motivo del incremento / ajuste <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={auditAdjustmentReason}
+                        onChange={(e) => setAuditAdjustmentReason(e.target.value)}
+                        placeholder="Ej: Se metió más cambio en caja, surtido de fondo, retiro parcial..."
+                        className="w-full px-4 py-2.5 text-xs font-semibold bg-white rounded-xl border-2 border-purple-200 focus:border-purple-600 outline-none transition-all"
+                      />
+                      <div className="flex flex-wrap gap-1.5 pt-0.5">
+                        {["Ingreso adicional de cambio", "Surtido de fondo de caja", "Corrección de conteo"].map((chip) => (
+                          <button
+                            key={chip}
+                            type="button"
+                            onClick={() => setAuditAdjustmentReason(chip)}
+                            className="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-white hover:bg-purple-50 text-stone-600 hover:text-purple-700 border border-stone-200 cursor-pointer transition-colors"
+                          >
+                            {chip}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Day Before Loader / Adjustment helper for Opening Audit OR Quick Adjustment when Editing */}
+              {(auditType === 'opening' || (isEditingAudit && showAdjustmentHelper)) && (
                 <div className="bg-gradient-to-br from-indigo-50/70 to-purple-50/70 border border-indigo-100 rounded-2xl p-5 space-y-4 shadow-sm">
-                  {lastClosingAudit ? (
+                  {auditType === 'opening' && (lastClosingAudit ? (
                     <>
                       <div className="flex items-start justify-between">
                         <div className="space-y-1">
@@ -6561,7 +6956,7 @@ const safeParseDate = (timestamp: any): Date => {
                         </button>
                       </div>
                     </div>
-                  )}
+                  ))}
 
                   {showAdjustmentHelper && (
                     <div className="bg-white/85 border border-indigo-100/80 rounded-2xl p-4 space-y-4 shadow-inner animate-in slide-in-from-top-1 duration-200">
@@ -6643,7 +7038,7 @@ const safeParseDate = (timestamp: any): Date => {
                             <span className="absolute left-3 text-xs font-bold text-stone-400">$</span>
                             <input
                               type="number"
-                              placeholder="Ej: 500, -1000 ..."
+                              placeholder="Ej: 500, 1000 ..."
                               className="w-full pl-7 pr-3 py-1.5 bg-stone-50 border border-stone-200 rounded-xl text-xs font-bold outline-none focus:border-indigo-400 focus:bg-white transition-all"
                               value={customAdjustmentRaw}
                               onChange={(e) => setCustomAdjustmentRaw(e.target.value)}
@@ -7024,10 +7419,10 @@ const safeParseDate = (timestamp: any): Date => {
                     <p className="text-xl font-serif font-black text-stone-750 mt-1">
                       {auditType === 'opening' 
                         ? formatCurrency(lastClosingAudit ? lastClosingAudit.totalPhysical : 0) 
-                        : formatCurrency(totalCash)}
+                        : formatCurrency(projectedTotalCash)}
                     </p>
                     <p className="text-[8px] text-stone-400 mt-1 italic">
-                      {auditType === 'opening' ? "(Cierre anterior)" : "(Inicio + Ventas - Gastos)"}
+                      {auditType === 'opening' ? "(Cierre anterior)" : "(Inicio + Ajustes + Ventas - Gastos)"}
                     </p>
                   </div>
 
@@ -7036,8 +7431,8 @@ const safeParseDate = (timestamp: any): Date => {
                     {(() => {
                       const expected = auditType === 'opening' 
                         ? (lastClosingAudit ? lastClosingAudit.totalPhysical : 0) 
-                        : totalCash;
-                      const diff = calculatePhysicalTotal(auditCounts) - expected;
+                        : projectedTotalCash;
+                      const diff = currentPhysicalTotal - expected;
                       if (Math.abs(diff) < 0.01) {
                         return (
                           <span className="inline-flex items-center px-4 py-1.5 rounded-xl text-[10px] font-black bg-green-100 text-green-700 uppercase tracking-widest leading-none mt-1 shadow-sm border border-green-200">
@@ -7071,12 +7466,7 @@ const safeParseDate = (timestamp: any): Date => {
                 className="flex-1 h-12 rounded-xl text-stone-500 font-bold hover:bg-stone-100/60" 
                 onClick={() => {
                   setShowAuditModal(false);
-                  setEditingAuditId(null);
-                  setShowAdjustmentHelper(false);
-                  setCustomAdjustmentRaw('');
-                  setAuditCounts({
-                    "1000": 0, "500": 0, "200": 0, "100": 0, "50": 0, "20_bill": 0, "20_coin": 0, "10": 0, "5": 0, "2": 0, "1": 0, "0.5": 0
-                  });
+                  resetAuditModalForm();
                 }}
               >
                 Cancelar
@@ -7086,12 +7476,13 @@ const safeParseDate = (timestamp: any): Date => {
                 className="flex-1 h-12 text-xs font-black rounded-xl bg-purple-700 hover:bg-purple-800 shadow-lg shadow-purple-650/20 tracking-widest uppercase cursor-pointer" 
                 onClick={handleSaveAudit}
               >
-                Guardar Arqueo {auditType === 'opening' ? '🌅' : auditType === 'closing' ? '🌌' : '⚡'}
+                {isEditingAudit ? (hasAuditDelta ? 'Guardar Ajuste y Recalcular Caja' : 'Actualizar Arqueo') : 'Guardar Arqueo'} {auditType === 'opening' ? '🌅' : auditType === 'closing' ? '🌌' : '⚡'}
               </Button>
             </CardFooter>
           </Card>
         </div>
-      )}
+        );
+      })()}
 
       {/* Audit History Modal (Historial de Arqueos) */}
       {showAuditHistory && (
@@ -7288,6 +7679,27 @@ const safeParseDate = (timestamp: any): Date => {
                           </div>
                         )}
 
+                        {audit.adjustmentHistory && audit.adjustmentHistory.length > 0 && (
+                          <div className="bg-purple-50/60 p-3 rounded-xl border border-purple-200 space-y-1.5">
+                            <p className="text-[10px] font-black text-purple-800 uppercase tracking-wider">
+                              Historial de Incrementos / Ajustes ({audit.adjustmentHistory.length})
+                            </p>
+                            {audit.adjustmentHistory.map((adj: any, idx: number) => (
+                              <div key={idx} className="text-[11px] text-stone-700 bg-white/85 px-2.5 py-1.5 rounded-lg border border-purple-100 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                                <div>
+                                  <span className={cn("font-black mr-1.5", adj.increment >= 0 ? "text-emerald-700" : "text-rose-700")}>
+                                    {adj.increment >= 0 ? '+' : '-'}{formatCurrency(Math.abs(adj.increment || 0))}
+                                  </span>
+                                  <span className="font-semibold text-stone-800">Motivo: {adj.reason}</span>
+                                </div>
+                                <span className="text-[9px] text-stone-450 font-mono">
+                                  {adj.timestamp ? new Date(adj.timestamp).toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' }) : ''} • {adj.userName}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
                         <div className="flex justify-between items-center bg-white/40 px-2 py-1.5 rounded-xl">
                           <button
                             type="button"
@@ -7297,6 +7709,21 @@ const safeParseDate = (timestamp: any): Date => {
                             {isSelected ? "Ocultar Desglose ▲" : "Ver Desglose de Monedas/Billetes ▼"}
                           </button>
                           <div className="flex items-center gap-1.5">
+                            {!audit.cancelled && (
+                              <Button 
+                                size="sm" 
+                                variant="outline" 
+                                className="h-8 px-2.5 text-[11px] text-indigo-700 hover:bg-indigo-50 font-bold border-indigo-200 flex items-center gap-1 cursor-pointer shadow-xs" 
+                                onClick={() => {
+                                  handleEditAudit(audit);
+                                  setShowAuditHistory(false);
+                                }}
+                                title="Editar / Ajustar monto del arqueo"
+                              >
+                                <Edit2 size={13} />
+                                <span>Editar / Ajustar</span>
+                              </Button>
+                            )}
                             <Button 
                               size="sm" 
                               variant="outline" 
